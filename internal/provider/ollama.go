@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -84,4 +85,71 @@ func (o *Ollama) Generate(ctx context.Context, req Request) (*Response, error) {
 		Provider:     o.Name(),
 		Model:        req.Model,
 	}, nil
+}
+
+type ollamaStreamChunk struct {
+	Message struct {
+		Content string `json:"content"`
+	} `json:"message"`
+	Done            bool `json:"done"`
+	PromptEvalCount int  `json:"prompt_eval_count"`
+	EvalCount       int  `json:"eval_count"`
+}
+
+func (o *Ollama) Stream(ctx context.Context, req Request) (<-chan StreamChunk, error) {
+	body, err := json.Marshal(ollamaRequest{
+		Model:    req.Model,
+		Messages: req.Messages,
+		Stream:   true,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("marshaling request: %w", err)
+	}
+
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		o.baseURL+"/api/chat", bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+
+	resp, err := o.httpClient.Do(httpReq)
+	if err != nil {
+		return nil, fmt.Errorf("ollama request: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		respBody, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		return nil, fmt.Errorf("ollama returned %d: %s", resp.StatusCode, string(respBody))
+	}
+
+	out := make(chan StreamChunk, 8)
+	go func() {
+		defer resp.Body.Close()
+		defer close(out)
+
+		scanner := bufio.NewScanner(resp.Body)
+		scanner.Buffer(make([]byte, 64*1024), 1024*1024)
+
+		for scanner.Scan() {
+			var chunk ollamaStreamChunk
+			if err := json.Unmarshal(scanner.Bytes(), &chunk); err != nil {
+				continue
+			}
+			c := StreamChunk{Delta: chunk.Message.Content}
+			if chunk.Done {
+				c.Done = true
+				c.InputTokens = chunk.PromptEvalCount
+				c.OutputTokens = chunk.EvalCount
+			}
+			out <- c
+			if chunk.Done {
+				return
+			}
+		}
+		if err := scanner.Err(); err != nil {
+			out <- StreamChunk{Error: err.Error()}
+		}
+	}()
+	return out, nil
 }

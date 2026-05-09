@@ -8,11 +8,12 @@ import (
 )
 
 type fakeProvider struct {
-	name string
+	name   string
+	stream []provider.StreamChunk
 }
 
-func (f *fakeProvider) Name() string         { return f.name }
-func (f *fakeProvider) Models() []string     { return []string{"fake-model"} }
+func (f *fakeProvider) Name() string     { return f.name }
+func (f *fakeProvider) Models() []string { return []string{"fake-model"} }
 func (f *fakeProvider) Generate(_ context.Context, req provider.Request) (*provider.Response, error) {
 	return &provider.Response{
 		Content:      "fake response",
@@ -21,6 +22,17 @@ func (f *fakeProvider) Generate(_ context.Context, req provider.Request) (*provi
 		Provider:     f.name,
 		Model:        req.Model,
 	}, nil
+}
+
+func (f *fakeProvider) Stream(_ context.Context, _ provider.Request) (<-chan provider.StreamChunk, error) {
+	out := make(chan provider.StreamChunk, len(f.stream))
+	go func() {
+		defer close(out)
+		for _, c := range f.stream {
+			out <- c
+		}
+	}()
+	return out, nil
 }
 
 func TestRouterCheapestStrategyRoutesShortPromptToOllama(t *testing.T) {
@@ -57,6 +69,74 @@ func TestRouterSpecificStrategyHonorsExplicitProvider(t *testing.T) {
 	if resp.Decision.Provider != "openai" {
 		t.Errorf("expected openai, got %s", resp.Decision.Provider)
 	}
+}
+
+func TestRouterStreamProducesDecisionThenDeltasThenDone(t *testing.T) {
+	fake := &fakeProvider{
+		name: "ollama",
+		stream: []provider.StreamChunk{
+			{Delta: "Hello"},
+			{Delta: " world"},
+			{Done: true, InputTokens: 5, OutputTokens: 8},
+		},
+	}
+	r := New(fake)
+
+	events, err := r.Stream(context.Background(), RouteRequest{
+		Request: provider.Request{
+			Messages: []provider.Message{{Role: "user", Content: "hi"}},
+		},
+		Strategy: StrategyCheapest,
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	var collected []StreamEvent
+	for ev := range events {
+		collected = append(collected, ev)
+	}
+
+	if len(collected) < 4 {
+		t.Fatalf("expected at least 4 events, got %d", len(collected))
+	}
+	if collected[0].Decision == nil {
+		t.Errorf("expected first event to carry decision")
+	}
+	if collected[1].Delta != "Hello" {
+		t.Errorf("expected first delta 'Hello', got %q", collected[1].Delta)
+	}
+	final := collected[len(collected)-1]
+	if !final.Done {
+		t.Errorf("expected last event Done=true")
+	}
+	if final.OutputTokens != 8 {
+		t.Errorf("expected 8 output tokens, got %d", final.OutputTokens)
+	}
+}
+
+func TestRouterStreamRejectsNonStreamingProvider(t *testing.T) {
+	type nonStreamProvider struct{ fakeProvider }
+	// The embedded fakeProvider already has Stream, so we use a different approach:
+	// build a provider that explicitly does NOT satisfy Streamer.
+	r := New(&nonStreamingProvider{name: "x"})
+
+	_, err := r.Stream(context.Background(), RouteRequest{
+		Request:  provider.Request{Messages: []provider.Message{{Role: "user", Content: "hi"}}},
+		Strategy: StrategySpecific,
+		Provider: "x",
+	})
+	if err == nil {
+		t.Fatal("expected error for non-streaming provider")
+	}
+}
+
+type nonStreamingProvider struct{ name string }
+
+func (n *nonStreamingProvider) Name() string     { return n.name }
+func (n *nonStreamingProvider) Models() []string { return nil }
+func (n *nonStreamingProvider) Generate(_ context.Context, _ provider.Request) (*provider.Response, error) {
+	return &provider.Response{Provider: n.name}, nil
 }
 
 func TestRouterTracksStats(t *testing.T) {

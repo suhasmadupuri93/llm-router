@@ -62,6 +62,17 @@ type RouteResponse struct {
 	ElapsedTime time.Duration `json:"-"`
 }
 
+// StreamEvent is a single SSE-friendly event from Stream.
+type StreamEvent struct {
+	Decision     *Decision `json:"decision,omitempty"`
+	Delta        string    `json:"delta,omitempty"`
+	Done         bool      `json:"done,omitempty"`
+	InputTokens  int       `json:"input_tokens,omitempty"`
+	OutputTokens int       `json:"output_tokens,omitempty"`
+	CostUSD      float64   `json:"cost_usd,omitempty"`
+	Error        string    `json:"error,omitempty"`
+}
+
 func (r *Router) Route(ctx context.Context, req RouteRequest) (*RouteResponse, error) {
 	decision, err := r.decide(req)
 	if err != nil {
@@ -165,4 +176,81 @@ func (r *Router) Stats() Stats {
 		TotalCostUSD:  r.stats.TotalCostUSD,
 		ByProvider:    by,
 	}
+}
+
+// Stream picks a provider and returns a channel of StreamEvents, including
+// the routing decision as the first event and final cost/usage at the end.
+func (r *Router) Stream(ctx context.Context, req RouteRequest) (<-chan StreamEvent, error) {
+	decision, err := r.decide(req)
+	if err != nil {
+		return nil, err
+	}
+
+	p, ok := r.providers[decision.Provider]
+	if !ok {
+		return nil, fmt.Errorf("provider %q not registered", decision.Provider)
+	}
+
+	streamer, ok := p.(provider.Streamer)
+	if !ok {
+		return nil, fmt.Errorf("provider %q does not support streaming", decision.Provider)
+	}
+
+	req.Request.Model = decision.Model
+
+	upstream, err := streamer.Stream(ctx, req.Request)
+	if err != nil {
+		return nil, err
+	}
+
+	out := make(chan StreamEvent, 8)
+	go func() {
+		defer close(out)
+
+		out <- StreamEvent{Decision: &decision}
+
+		var inputTokens, outputTokens int
+		var content strings.Builder
+
+		for chunk := range upstream {
+			if chunk.Error != "" {
+				out <- StreamEvent{Error: chunk.Error}
+				return
+			}
+			if chunk.Delta != "" {
+				content.WriteString(chunk.Delta)
+				out <- StreamEvent{Delta: chunk.Delta}
+			}
+			if chunk.InputTokens > 0 {
+				inputTokens = chunk.InputTokens
+			}
+			if chunk.OutputTokens > 0 {
+				outputTokens = chunk.OutputTokens
+			}
+			if chunk.Done {
+				costUSD := cost.Estimate(&provider.Response{
+					Provider:     decision.Provider,
+					Model:        decision.Model,
+					InputTokens:  inputTokens,
+					OutputTokens: outputTokens,
+				})
+
+				r.mu.Lock()
+				r.stats.TotalRequests++
+				r.stats.TotalCostUSD += costUSD
+				r.stats.ByProvider[decision.Provider]++
+				r.mu.Unlock()
+
+				out <- StreamEvent{
+					Done:         true,
+					InputTokens:  inputTokens,
+					OutputTokens: outputTokens,
+					CostUSD:      costUSD,
+				}
+				return
+			}
+		}
+	}()
+
+	return out, nil
 }
