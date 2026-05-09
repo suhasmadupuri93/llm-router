@@ -27,3 +27,17 @@ type Provider interface {
 	Generate(ctx context.Context, req Request) (*Response, error)
 	Models() []string
 }
+
+// StreamChunk is one event from a streaming response.
+type StreamChunk struct {
+	Delta        string `json:"delta,omitempty"`
+	Done         bool   `json:"done,omitempty"`
+	InputTokens  int    `json:"input_tokens,omitempty"`
+	OutputTokens int    `json:"output_tokens,omitempty"`
+	Error        string `json:"error,omitempty"`
+}
+
+// Streamer is an optional capability — providers that support token streaming.
+type Streamer interface {
+	Stream(ctx context.Context, req Request) (<-chan StreamChunk, error)
+}

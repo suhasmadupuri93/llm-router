@@ -69,7 +69,18 @@ Response includes the **decision** the router made and the **estimated cost**:
 |--------|------|---------|
 | `GET`  | `/healthz` | Liveness check |
 | `GET`  | `/stats`   | Request counts and total cost |
-| `POST` | `/v1/generate` | Route an inference request |
+| `POST` | `/v1/generate` | Route an inference request (synchronous) |
+| `POST` | `/v1/stream`   | Route + stream tokens via Server-Sent Events |
+
+### Streaming example
+
+```bash
+curl -N -X POST http://localhost:8080/v1/stream \
+  -H "Content-Type: application/json" \
+  -d '{"strategy":"cheapest","messages":[{"role":"user","content":"Write a haiku"}]}'
+```
+
+You'll receive SSE events: first the routing `decision`, then a stream of `delta` chunks, then a final `done` event with token usage and cost. All three providers (OpenAI, Anthropic, Ollama) implement the `Streamer` interface, and the router transparently fans the upstream stream out to the client.
 
 ## Project Structure
 
@@ -93,7 +104,7 @@ make smoke   # curl round-trip against running router
 
 ## Roadmap
 
-- [ ] Streaming responses (SSE)
+- [x] Streaming responses (SSE) — OpenAI, Anthropic, Ollama
 - [ ] Per-tenant rate limiting and budgets
 - [ ] Prometheus metrics endpoint
 - [ ] Fallback chains (try cheapest, fall back to OpenAI on error)
